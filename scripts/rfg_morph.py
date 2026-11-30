@@ -11,7 +11,8 @@ auto() runs before every render of a celebrity reel:
   before BEFORE_MODELS in order (Gemini, then Grok Imagine Image when Gemini refuses) repaint the last frame with worse grooming (messy
          flat hair, patchy beard, ungroomed brows, dull skin, flat light), aligned back onto it with MediaPipe's face mesh. A vision check
          wants the same person and a difference a viewer sees at phone size; one retry per model
-  model  MODELS in order, Grok Imagine Video first. Veo is not used (board, 27 Nov: "dont use veo"). A refusal moves on to the next model
+  model  MODELS in order, Alibaba Wan 3.0 first (board, 30 Nov 2026, SLA-1780: "replace grok by alibaba wan"), Hailuo when Wan's public
+         figure filter refuses. Veo is not used (board, 27 Nov: "dont use veo"). A refusal moves on to the next model
   check  the clip's frames are checked (blink, mouth, camera move, hands, broken face, a different person), trimmed to the clean stretch
          that reaches the portrait, holding the "before" HOLD s first (the clip is padded with its first frame when it changes too early);
          a failed check gets a new clip, up to TRIES clips. When none is clean the last take still plays (trimmed as if clean, `forced` in
@@ -19,7 +20,7 @@ auto() runs before every render of a celebrity reel:
 
 The decision is kept in work/<id>/morph.json, the "before" in work/<id>/morph/before.jpg and the clip in work/<id>/morph/clip.mp4, so a
 re-render costs nothing; `rfg.sh morph <id> --redo` decides again. A new cutout (restyle) also decides again. RFG_MORPH=off skips it. About
-$0.07 for the "before", $0.26 a clip and a cent of checks. Needs PIL, numpy, OpenCV and mediapipe (reel-factory's pylib, put on PYTHONPATH
+$0.07 for the "before", $0.15 a Wan clip ($0.25 on Hailuo) and a cent of checks. Needs PIL, numpy, OpenCV and mediapipe (reel-factory's pylib, put on PYTHONPATH
 by rfg.sh) and models/face_landmarker.task in the data home; without them the reel keeps its still hook."""
 import base64, hashlib, json, os, shutil, subprocess, time, urllib.error, urllib.request
 
@@ -27,7 +28,7 @@ import rfg_lib as L
 
 # the video models in order (first/last-frame clips over OpenRouter /videos); pack config.json "morph": {"models": [...]} overrides
 MODELS = L.CFG.get("morph", {}).get("models") or [
-    {"model": "x-ai/grok-imagine-video-1.5", "seconds": 3, "resolution": "480p", "usd_per_clip": 0.26},
+    {"model": "alibaba/wan-3.0", "seconds": 3, "resolution": "480p", "usd_per_clip": 0.15},
     {"model": "minimax/hailuo-3-max", "seconds": 5, "resolution": "480p", "usd_per_clip": 0.25}]
 MCFG = MODELS[0]
 # the "before glow-up" still: image edit models in order (Gemini via chat completions, Grok Imagine Image via /images/generations)
@@ -83,7 +84,7 @@ class Unavailable(Exception):
 
 
 class Refused(Exception):
-    """The video model's content filter refused the frames (Veo and Wan refuse many public figures' photos). Never retried on the same
+    """The video model's content filter refused the frames (Veo and Wan refuse many public figures' likeness, even painted). Never retried on the same
     model: the filter is the provider's policy, not a glitch. auto() moves on to the next model in MODELS."""
 
 
