@@ -36,7 +36,7 @@ BEFORE_MODELS = L.CFG.get("morph", {}).get("before_models") or [
     {"model": L.CFG["restyle"]["model"], "api": "chat"},
     {"model": "x-ai/grok-imagine-image-2.0", "api": "images"}]
 BEFORE_TRIES = 2              # "before" stills per model at most (the vision check rejected the first)
-TRIES = 3                     # clips per reel at most (a refusal moves on to the next model)
+TRIES = 2                     # clips per reel at most, the second only for a real fault the frame check saw (SLA-1780; a refusal moves on to the next model)
 FRAME = (1080, 1920)          # the reel frame
 VEO = (720, 1280)             # the first/last frames sent to the model (9:16; the composition fills the reel frame with the clip)
 HOOK_CROP = {"w": 1400, "x": -160, "y": 250}   # engine theme.ts HOOK_FULL.crop
@@ -57,7 +57,7 @@ GROOM = {
           "skin with mild under-eye shadows; flat dull lighting")}
 BEFORE_PROMPT = ("Edit this painted portrait into the \"before glow-up\" version of the same person, for a before/after reel. Keep exactly "
                  "the same person and likeness, face shape, eyes, nose, lips, head position, pose, expression, framing, camera distance, "
-                 "clothing, the flat dark purple background and the same painted digital-painting style. Change only the grooming: %s. "
+                 "the exact head angle and tilt (do not turn, tilt or move the head or shoulders at all), clothing, the flat dark purple background and the same painted digital-painting style. Change only the grooming: %s. "
                  "Not ugly, not ill, not older: the same person on an unkempt day. No text. Vertical 9:16, same composition.")
 BEFORE_CHECK = ("Image 1 is a \"before glow-up\" edit of image 2, a painted portrait, for a before/after reel that morphs image 1 into image "
                 "2 full screen on a phone in about 2 seconds. Answer JSON only: {\"same_person\": true|false (clearly the same person, "
@@ -67,8 +67,9 @@ BEFORE_CHECK = ("Image 1 is a \"before glow-up\" edit of image 2, a painted port
                 "and the skin turns clear and glowing', at most 25 words\"}")
 PROMPT = ("Locked-off static camera, head-and-shoulders painted portrait on a plain dark purple background, a glow-up transformation. The "
           "same person keeps the same pose, head position and expression for the whole clip while %s, a smooth continuous morph from the "
-          "first frame into the last frame. No camera movement, no head movement, no blinking, no talking, no hands or objects entering "
-          "the frame, no text.")
+          "first frame into the last frame. The eyes stay fully open and look straight into the camera from the first frame to the "
+          "last, the mouth stays closed. No camera movement, no head movement, no blinking, no squinting, no talking, no smile, no hands "
+          "or objects entering the frame, no text.")
 CHECK = ("Image 1 is a contact sheet of %d frames (left to right, top to bottom, each labelled with its second) from a %d s AI video that "
          "glows up a \"before\" version of a painted portrait from its first frame into image 2 (the portrait it must land on). The "
          "intended change: %s. That change, including the soft blend while it happens and %s, is expected: never flag it. For every frame "
@@ -343,14 +344,17 @@ def trim(frames, ok, first, last, start=None, play=PLAY):
         prog[t], gap[t] = (da / (da + dz) if da + dz > 1e-6 else 1.0), dz
     ts = sorted(frames)
     late = 0.75 * (ts[-1] + 0.05)       # the change must start in the first three quarters of the clip
-    if isinstance(start, (int, float)) and 0 < start < late:
-        t_in = round(max(0.0, start - 0.25), 2)
-    else:
-        t_in = max([0.0] + [t for t in ts if prog[t] < 0.15 and t < late])
-        t_in = max(0.0, round(t_in - 0.25, 2)) if t_in else 0.0
+    measured = max([0.0] + [t for t in ts if prog[t] < 0.15 and t < late])
+    measured = max(0.0, round(measured - 0.25, 2)) if measured else 0.0
+    t_in = round(max(0.0, start - 0.25), 2) if isinstance(start, (int, float)) and 0 < start < late else measured
     t_in = max([0.0] + [t for t in ts if t <= t_in])
+    # hold() freezes the `in` frame as the "before": it must be clean and still look like it. The vision check's change_starts is often
+    # late (the frame where the change is "visibly under way" is already half-way): fall back to the latest earlier frame that is, never
+    # throw a clean take away over it (SLA-1780: RSG0049 takes 1-2 and RSG0022 take 1 were clean and paid for again)
     if t_in > 0 and (not ok.get(t_in, False) or prog[t_in] > 0.3):
-        return None                     # hold() freezes the `in` frame as the "before": it must be clean and still look like it
+        t_in = max([0.0] + [t for t in ts if t <= min(t_in, measured or t_in) and ok.get(t, False) and prog[t] <= 0.3])
+    if t_in > 0 and (not ok.get(t_in, False) or prog[t_in] > 0.3):
+        return None
     t_out = None
     for t in ts:
         if t <= t_in:
@@ -415,15 +419,22 @@ def check_clip(clip, first, last, work, change, play=PLAY):
     sheet = contact_sheet(fr, os.path.join(work, "check.jpg"))
     j, usd = L.chat_json(CHECK % (len(fr), round(secs), change, "a slight shift of the head or expression towards the portrait's",
                                   "a head turn or tilt, "), [sheet, last])
-    rows = {round(float(f.get("t", -1)), 2): bool(f.get("ok")) for f in (j.get("frames") or []) if isinstance(f, dict)}
-    ok = {t: rows.get(t, False) for t in fr}
+    rows = {}
+    for f in j.get("frames") or []:
+        try:
+            rows[round(float(f.get("t", -1)), 2)] = bool(f.get("ok"))
+        except (AttributeError, TypeError, ValueError):
+            pass
+    # the model labels the last frame 3.0 for 2.95 and so on: a frame takes the nearest answered label; one it left out is not a fault
+    ok = {t: next((v for u, v in sorted(rows.items(), key=lambda r: abs(r[0] - t)) if abs(u - t) <= 0.13), True) for t in fr}
     bad = ["%.2f %s" % (round(float(f.get("t", 0)), 2), f.get("issue") or "") for f in j.get("frames") or [] if isinstance(f, dict) and not f.get("ok")]
     if j.get("same_person") is False:
         return None, "the clip changes the person", usd
     if not rows:
         return None, "no frame check: %s" % (j.get("notes") or "empty answer"), usd
     st = j.get("change_starts")
-    return trim(fr, ok, first, last, st if isinstance(st, (int, float)) else None, play), "; ".join(bad) or "clean", usd
+    tr = trim(fr, ok, first, last, st if isinstance(st, (int, float)) else None, play)
+    return tr, ("; ".join(bad) or "clean") + ("" if tr else " (no clean stretch reaches the portrait)"), usd
 
 
 # ------------------------------------------------------------------ the decision

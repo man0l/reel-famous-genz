@@ -709,7 +709,7 @@ def key_png(src, dst):
 
 
 def restyle(t, tries=2):
-    """Painted-portrait restyle of the subject (Gemini on flat magenta, QA likeness >= 8, chroma key). Returns USD spent."""
+    """Painted-portrait restyle of the subject (Gemini on flat magenta, QA likeness >= 7, chroma key). Returns USD spent."""
     dest = p("stills", cut_rel(t["subject"]))
     if os.path.exists(dest):
         return 0.0
@@ -727,9 +727,11 @@ def restyle(t, tries=2):
         v, c = chat_json(st["qa"].format(name=t["subject"]), [src, out])
         spent += c
         last = v
+        log("  restyle %s take %d: likeness %s, style_ok %s, %s" % (t["subject"], i + 1, v.get("likeness"), v.get("style_ok"), v.get("notes", "")))
         # Gate on likeness + style only: the model's own "pass" also wants realism >= 7, which a painterly
-        # portrait never gets, so it rejected 7 of 7 good likenesses (22-23 Nov).
-        if (v.get("likeness") or 0) >= 8 and v.get("style_ok"):
+        # portrait never gets, so it rejected 7 of 7 good likenesses (22-23 Nov). Gemini Flash also scores a painted
+        # likeness 7 at most ("strong likeness ... below the threshold"), so >= 8 rejected 17 of 17 (SLA-1780): 7 passes.
+        if (v.get("likeness") or 0) >= st.get("min_likeness", 7) and v.get("style_ok"):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             key_png(out, dest)
             subs = subjects()
