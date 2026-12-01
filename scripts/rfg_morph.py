@@ -29,7 +29,9 @@ import rfg_lib as L
 # the video models in order (first/last-frame clips over OpenRouter /videos); pack config.json "morph": {"models": [...]} overrides
 MODELS = L.CFG.get("morph", {}).get("models") or [
     {"model": "alibaba/wan-3.0", "seconds": 3, "resolution": "480p", "usd_per_clip": 0.15},
-    {"model": "minimax/hailuo-3-max", "seconds": 5, "resolution": "480p", "usd_per_clip": 0.25}]
+    # only when Wan's public-figure filter refuses: minimax/hailuo-3-max lost its OpenRouter endpoint (BYOK-only, 1 Dec 2026) and
+    # bytedance/seedance-2.5-flash refuses the same faces ("copyright restrictions"); Grok took every face Wan refuses (27 Nov)
+    {"model": "x-ai/grok-imagine-video-1.5", "seconds": 3, "resolution": "480p", "usd_per_clip": 0.26}]
 MCFG = MODELS[0]
 # the "before glow-up" still: image edit models in order (Gemini via chat completions, Grok Imagine Image via /images/generations)
 BEFORE_MODELS = L.CFG.get("morph", {}).get("before_models") or [
@@ -97,7 +99,7 @@ def qa_times(seconds):
 QA_TIMES = qa_times(MCFG["seconds"])
 
 
-REFUSAL = ("filtered", "usage guidelines", "public figure", "violat", "safety", "prominent")
+REFUSAL = ("filtered", "usage guidelines", "public figure", "violat", "safety", "prominent", "copyright")
 
 
 def libs():
@@ -251,7 +253,10 @@ def _call(url, body=None):
     try:
         return json.load(urllib.request.urlopen(req, timeout=120))
     except urllib.error.HTTPError as e:
-        raise L.Fatal("OpenRouter HTTP %s %s" % (e.code, e.read()[:300].decode(errors="replace")))
+        body = e.read()[:300].decode(errors="replace")
+        if e.code == 404 and "No endpoints found" in body:
+            raise Refused("no OpenRouter endpoint: %s" % body[:120])  # the model is gone: move on to the next one, like a refusal
+        raise L.Fatal("OpenRouter HTTP %s %s" % (e.code, body))
 
 
 def gen_clip(first, last, change, out, timeout=900, cfg=None):
@@ -515,10 +520,8 @@ def auto(tid, redo=False, tries=TRIES):
             return done(change, before_check=bnotes)
         plan["change"], plan["before_check"] = change, bnotes
     notes, takes, models = [], [], list(MODELS)
-    for attempt in range(tries):
-        if not models:
-            break
-        take = os.path.join(work, "take%d.mp4" % (attempt + 1))
+    while models and len(takes) < tries:  # a refusal (free) moves on to the next model and does not use up a clip
+        take = os.path.join(work, "take%d.mp4" % (len(takes) + 1))
         try:
             plan["usd"] += gen_clip(first, last, plan["change"], take, cfg=models[0])
         except Refused as e:
